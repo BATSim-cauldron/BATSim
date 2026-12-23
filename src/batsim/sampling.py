@@ -121,65 +121,56 @@ def _sample_galaxy_profile_on_stamp(
     )
 
     if offsets is None:
-        coords_backend = stamp.coords
-    else:
-        n_offsets = offsets.shape[0]
-        # Keep all offset coordinates in one large batch so the transform and
-        # C++ sampling calls remain vectorized.
-        coords_backend = stamp.coords[None, :, :] + offsets[:, :, None]
-        coords_backend = xp.transpose(coords_backend, (1, 0, 2))
-        coords_backend = coords_backend.reshape(2, n_offsets * stamp.nn * stamp.nn)
-
-    coords_backend = _apply_prepared_transforms(
-        coords=coords_backend,
-        transform_obj=transform_obj,
-        xp=xp,
-    )
-
-    if profile:
-        sync_if_gpu(xp)
-        end = time.time()
-        print(f"Build coordinates and transforms took {end - start:.3f} seconds")
-
-    if profile:
-        sync_if_gpu(xp)
-    start = time.time()
-
-    coords = _to_numpy(xp, coords_backend)
-    del coords_backend
-
-    if profile:
-        sync_if_gpu(xp)
-        end = time.time()
-        print(f"Transfer coords to CPU took {end - start:.3f} seconds")
-
-    start = time.time()
-
-    gal_prof = _sample_galaxy_profile(
-        gal_obj=gal_obj,
-        coords=coords,
-        fine_scale=fine_scale,
-        real_dtype=real_dtype,
-    )
-
-    if integration_order > 1:
-        gal_prof = np.asarray(gal_prof).reshape(
-            integration_order * integration_order,
-            stamp.nn,
-            stamp.nn,
+        coords_backend = _apply_prepared_transforms(
+            coords=stamp.coords,
+            transform_obj=transform_obj,
+            xp=xp,
         )
-        weights = _to_numpy(xp, weights).astype(np.dtype(real_dtype), copy=False)
-        gal_prof = np.tensordot(
-            weights,
-            gal_prof,
-            axes=(0, 0),
-        ).astype(np.dtype(real_dtype), copy=False)
+        coords = _to_numpy(xp, coords_backend)
+        del coords_backend
+        gal_prof = _sample_galaxy_profile(
+            gal_obj=gal_obj,
+            coords=coords,
+            fine_scale=fine_scale,
+            real_dtype=real_dtype,
+        )
+        del coords
+    else:
+        # One sub-pixel offset at a time: shift, transform, sample and add
+        # with its weight.  A single batch of all offsets would hold
+        # integration_order**2 copies of the fine-grid coordinates (and of
+        # every temporary of the transform) at once.
+        real_np = np.dtype(real_dtype)
+        weights = _to_numpy(xp, weights).astype(real_np, copy=False)
+        gal_prof = None
+        for k in range(offsets.shape[0]):
+            coords_backend = _apply_prepared_transforms(
+                coords=stamp.coords + offsets[k][:, None],
+                transform_obj=transform_obj,
+                xp=xp,
+            )
+            coords = _to_numpy(xp, coords_backend)
+            del coords_backend
+            sample = np.asarray(
+                _sample_galaxy_profile(
+                    gal_obj=gal_obj,
+                    coords=coords,
+                    fine_scale=fine_scale,
+                    real_dtype=real_dtype,
+                )
+            ).reshape(stamp.nn, stamp.nn)
+            del coords
+            sample *= weights[k]
+            if gal_prof is None:
+                gal_prof = sample
+            else:
+                gal_prof += sample
+            del sample
+        gal_prof = gal_prof.astype(real_np, copy=False)
 
     end = time.time()
     if profile:
-        print(f"Galaxy sampling took {end - start:.3f} seconds")
-
-    del coords
+        print(f"Build coordinates, transforms and galaxy sampling took {end - start:.3f} seconds")
 
     if profile:
         sync_if_gpu(xp)
